@@ -1,17 +1,19 @@
-'use strict'
+import assert from 'node:assert/strict'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import crypto from 'node:crypto'
+import dns from 'node:dns'
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { PassThrough } from 'node:stream'
 
-const assert = require('node:assert/strict')
-const { afterEach, beforeEach, describe, it, mock } = require('node:test')
-const crypto = require('node:crypto')
-const dns = require('node:dns')
-const fsSync = require('node:fs')
-const fs = require('node:fs/promises')
-const path = require('node:path')
-const { PassThrough } = require('node:stream')
+import { Address } from '@haraka/email-address'
+import { CONT } from '@haraka/constants'
+import { Header } from '@haraka/email-message'
+import { logger, makeConnection, makePlugin } from '@haraka/test-fixtures'
+import * as utils from '@haraka/utils'
 
-const { Address } = require('@haraka/email-address')
-const { logger, makeConnection, makePlugin } = require('haraka-test-fixtures')
-const utils = require('haraka-utils')
+import { DKIMSignStream } from '../lib/dkim.js'
 
 // The 512-bit RSA key stored in test/config/dkim/example.com/private.
 // Its value is produced by load_key(), which calls config.get(file, 'data').join('\n').
@@ -49,7 +51,7 @@ describe('plugin', () => {
   })
 })
 
-describe('uses haraka-test-fixtures', () => {
+describe('uses @haraka/test-fixtures', () => {
   it('sets up a connection', () => {
     const conn = makeConnection()
     assert.ok(conn.server)
@@ -74,6 +76,7 @@ const expectedCfg = {
     enabled: true,
     timeout: 9,
   },
+  body_canon: 'simple',
   headers_to_sign: [
     'from',
     'sender',
@@ -93,7 +96,7 @@ const expectedCfg = {
 
 describe('register', () => {
   beforeEach(() => {
-    plugin.config.root_path = path.resolve(__dirname, 'config')
+    plugin.config.root_path = path.resolve(import.meta.dirname, 'config')
   })
 
   it('registers and populates cfg', () => {
@@ -108,7 +111,7 @@ describe('register', () => {
   })
 
   it('notes the relaying state at data_post when not signing', () => {
-    plugin.config.root_path = path.resolve(__dirname, '..', 'config')
+    plugin.config.root_path = path.resolve(import.meta.dirname, '..', 'config')
     plugin.register()
     assert.equal(plugin.cfg.sign.enabled, false)
     assert.ok(plugin.hooks.data_post?.includes('note_relaying'))
@@ -117,7 +120,7 @@ describe('register', () => {
 
 describe('load_dkim_ini', () => {
   beforeEach(() => {
-    plugin.config.root_path = path.resolve(__dirname, 'config')
+    plugin.config.root_path = path.resolve(import.meta.dirname, 'config')
   })
 
   it('loads dkim.ini and populates cfg', () => {
@@ -384,7 +387,7 @@ describe('load_key', () => {
 // ─── Fixtures for hook tests ──────────────────────────────────────────────────
 
 const rsa1024PrivateKey = fsSync.readFileSync(
-  path.join(__dirname, 'fixtures', 'rsa1024.private.pem'),
+  path.join(import.meta.dirname, 'fixtures', 'rsa1024.private.pem'),
   'utf8',
 )
 const rsa1024PublicKeyDer = crypto
@@ -393,26 +396,19 @@ const rsa1024PublicKeyDer = crypto
   .toString('base64')
 
 // Build a signed email string using the rsa1024 key.
-function buildSignedEmail(headerLines, body) {
-  return new Promise((resolve, reject) => {
-    const { DKIMSignStream } = require('../lib/dkim')
-    const message = require('haraka-email-message')
-    const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
-    const header = new message.Header()
-    header.parse(headerLines)
-    const props = {
-      selector: 'testkey',
-      domain: 'example.com',
-      private_key: rsa1024PrivateKey,
-      headers: ['from'],
-    }
-    const signer = new DKIMSignStream(props, header, (err, val) => {
-      if (err) return reject(err)
-      resolve(`DKIM-Signature: ${val}\r\n${emailStr}`)
-    })
-    signer.write(Buffer.from(emailStr))
-    signer.end()
-  })
+async function buildSignedEmail(headerLines, body) {
+  const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
+  const header = new Header()
+  header.parse(headerLines)
+  const props = {
+    selector: 'testkey',
+    domain: 'example.com',
+    private_key: rsa1024PrivateKey,
+    headers: ['from'],
+  }
+  const signer = new DKIMSignStream(props, header)
+  signer.end(Buffer.from(emailStr))
+  return `DKIM-Signature: ${await signer.done}\r\n${emailStr}`
 }
 
 // Set up a plugin instance configured for hook tests (sign.enabled=true, 1024-bit key).
@@ -423,7 +419,7 @@ function makeSignPlugin() {
   delete p.config.overrides_path
   p.register()
   p.private_key = rsa1024PrivateKey // override 512-bit key with usable key
-  process.env.HARAKA = path.join(__dirname, 'fixtures') // no dkim/ subdir here → falls back
+  process.env.HARAKA = path.join(import.meta.dirname, 'fixtures') // no dkim/ subdir here → falls back
   return p
 }
 
@@ -529,7 +525,7 @@ describe('hook_pre_send_trans_email', () => {
     plugin.cfg.sign.selector = undefined
     plugin.private_key = undefined
     // No per-domain key dir (HARAKA points to fixtures, no dkim/ dir)
-    process.env.HARAKA = path.join(__dirname, 'fixtures')
+    process.env.HARAKA = path.join(import.meta.dirname, 'fixtures')
 
     connection.transaction.mail_from = new Address('<test@example.com>')
     plugin.hook_pre_send_trans_email(() => {
@@ -541,6 +537,94 @@ describe('hook_pre_send_trans_email', () => {
       )
       done()
     }, connection)
+  })
+})
+
+describe('hook_pre_send_trans_email signing error', () => {
+  it('records the error and calls next once, without a code', async () => {
+    const plugin = makeSignPlugin()
+    plugin.cfg.sign.domain = 'example.com'
+    plugin.cfg.sign.selector = 'mail'
+    plugin.private_key = 'not a key'
+
+    const conn = makeConnection({ withTxn: true })
+    conn.transaction.mail_from = new Address('<test@example.com>')
+    conn.transaction.header.add('From', 'test@example.com')
+    const pass = new PassThrough()
+    conn.transaction.message_stream = pass
+    pass.end(Buffer.from('From: test@example.com\r\n\r\nHello\r\n'))
+
+    const calls = []
+    await new Promise((resolve) => {
+      plugin.hook_pre_send_trans_email((...args) => {
+        calls.push(args)
+        resolve()
+      }, conn)
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.deepEqual(calls, [[]])
+    assert.equal(conn.transaction.header.get('DKIM-Signature'), '')
+    assert.ok(conn.transaction.results.get(plugin).err.length)
+  })
+})
+
+describe('get_body_canon', () => {
+  beforeEach(() => plugin.load_dkim_ini())
+
+  it('defaults to simple', () => {
+    plugin.cfg.canon = {}
+    assert.equal(plugin.get_body_canon(), 'simple')
+  })
+
+  it('accepts relaxed in any case', () => {
+    plugin.cfg.canon = { body: ' Relaxed ' }
+    assert.equal(plugin.get_body_canon(), 'relaxed')
+  })
+
+  it('falls back to simple for an unknown value', () => {
+    plugin.cfg.canon = { body: 'relaxed  ; allowed: simple, relaxed' }
+    assert.equal(plugin.get_body_canon(), 'simple')
+  })
+})
+
+describe('get_sigerror_log_level', () => {
+  beforeEach(() => plugin.load_dkim_ini())
+
+  it('normalizes the level', () => {
+    plugin.cfg.verify.sigerror_log_level = ' WARN '
+    assert.equal(plugin.get_sigerror_log_level(), 'warn')
+  })
+
+  it('drops an unknown level', () => {
+    plugin.cfg.verify.sigerror_log_level = 'warning'
+    assert.equal(plugin.get_sigerror_log_level(), undefined)
+  })
+})
+
+describe('message_stream errors', () => {
+  it('reject verification instead of hanging', async () => {
+    plugin.load_dkim_ini()
+    const pass = new PassThrough()
+    connection.transaction.message_stream = pass
+    const verifying = plugin.run_verify_stream(connection.transaction)
+    pass.write(Buffer.from('DKIM-Signature: v=1\r\n'))
+    pass.emit('error', new Error('spool read failed'))
+    await assert.rejects(verifying, { message: 'spool read failed' })
+    assert.equal(pass.listenerCount('error'), 0)
+  })
+
+  it('reject signing instead of hanging', async () => {
+    const pass = new PassThrough()
+    connection.transaction.message_stream = pass
+    const signing = plugin.run_sign_stream(connection.transaction, {
+      selector: 'mail',
+      domain: 'example.com',
+      private_key: rsa1024PrivateKey,
+      headers: ['from'],
+    })
+    pass.emit('error', new Error('spool read failed'))
+    await assert.rejects(signing, { message: 'spool read failed' })
   })
 })
 
@@ -613,7 +697,11 @@ describe('dkim_verify', () => {
           const wrongKey = crypto
             .createPublicKey(
               fsSync.readFileSync(
-                path.join(__dirname, 'fixtures', 'rsa1280.private.pem'),
+                path.join(
+                  import.meta.dirname,
+                  'fixtures',
+                  'rsa1280.private.pem',
+                ),
                 'utf8',
               ),
             )
@@ -663,6 +751,47 @@ describe('dkim_verify', () => {
         pass.end(Buffer.from(signedEmail))
       })
       .catch(done)
+  })
+
+  it('records a verify error and calls next once, without a code', async (t) => {
+    plugin.load_dkim_ini()
+    plugin.cfg.verify.enabled = true
+    process.env.MAX_HEADER_SIZE = '10'
+    t.after(() => delete process.env.MAX_HEADER_SIZE)
+
+    const pass = new PassThrough()
+    connection.transaction.message_stream = pass
+
+    const args = await new Promise((resolve) => {
+      plugin.dkim_verify((...a) => resolve(a), connection)
+      pass.end(Buffer.from('X-Large: ' + 'a'.repeat(50) + '\r\n\r\nHi\r\n'))
+    })
+    assert.deepEqual(args, [])
+    assert.deepEqual(connection.transaction.results.get(plugin).err, [
+      'maximum header size exceeded',
+    ])
+  })
+
+  it('logs signature errors at sigerror_log_level', async () => {
+    plugin.load_dkim_ini()
+    plugin.cfg.verify.enabled = true
+    plugin.cfg.verify.sigerror_log_level = 'notice'
+
+    const notices = []
+    connection.lognotice = (_plugin, msg) => notices.push(msg)
+
+    const pass = new PassThrough()
+    connection.transaction.message_stream = pass
+    await new Promise((resolve) => {
+      plugin.dkim_verify(resolve, connection)
+      pass.end(
+        Buffer.from(
+          'DKIM-Signature: v=1; a=rsa-sha256; d=example.com; s=sel; h=from; bh=AAAA; b=AAAA\r\nFrom: test@example.com\r\n\r\nHello\r\n',
+        ),
+      )
+    })
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /result=fail \(body hash did not verify\)$/)
   })
 
   // Regression for haraka/message-stream#22.

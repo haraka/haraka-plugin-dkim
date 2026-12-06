@@ -2,40 +2,50 @@
 
 // DKIM test tool
 
-const nopt = require('nopt')
-const path = require('path')
-const base_path = path.join(__dirname, '..')
-const dkim = require(`${base_path}/lib/dkim`)
-const DKIMVerifyStream = dkim.DKIMVerifyStream
+import { parseArgs } from 'node:util'
 
-const parsed = nopt({ debug: Boolean, time_skew: Number, help: Boolean })
+import { DKIMObject, DKIMVerifyStream } from '../lib/dkim.js'
 
 function print_usage() {
   console.log('Usage: dkimverify [--debug] [--time_skew=123] < message')
   process.exit(1)
 }
 
+let parsed
+try {
+  parsed = parseArgs({
+    options: {
+      debug: { type: 'boolean' },
+      time_skew: { type: 'string' },
+      help: { type: 'boolean' },
+    },
+  }).values
+} catch (err) {
+  console.log(err.message)
+  print_usage()
+}
+
 if (parsed.help) print_usage()
 
 if (!parsed.debug) {
-  dkim.DKIMObject.prototype.debug = function (str) {}
-  DKIMVerifyStream.prototype.debug = function (str) {}
+  DKIMObject.prototype.debug = () => {}
+  DKIMVerifyStream.prototype.debug = () => {}
 }
 
 const opts = {}
-if (parsed.time_skew) opts.allowed_time_skew = parsed.time_skew
+if (parsed.time_skew) opts.allowed_time_skew = Number(parsed.time_skew)
 
-const verifier = new DKIMVerifyStream(opts, (err, result, results) => {
-  if (err) console.log(err.message)
-  if (Array.isArray(results)) {
-    results.forEach(function (res) {
-      console.log(
-        `identity="${res.identity}" domain="${res.domain}" result=${res.result} ${res.error ? `(${res.error})` : ''}`,
-      )
-    })
-  } else {
-    console.log(`Result: ${result}`)
-  }
-})
-
+const verifier = new DKIMVerifyStream(opts)
 process.stdin.pipe(verifier)
+
+try {
+  const { result, results } = await verifier.done
+  for (const res of results) {
+    console.log(
+      `identity="${res.identity}" domain="${res.domain}" result=${res.result} ${res.error ? `(${res.error})` : ''}`,
+    )
+  }
+  if (!results.length) console.log(`Result: ${result}`)
+} catch (err) {
+  console.log(err.message)
+}

@@ -1,26 +1,22 @@
-'use strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 
-const fs = require('node:fs/promises')
-const path = require('node:path')
+import { parseHeader } from '@haraka/email-address'
+import * as utils from '@haraka/utils'
 
-const { parseHeader } = require('@haraka/email-address')
-const utils = require('haraka-utils')
+import { DKIMObject, DKIMSignStream, DKIMVerifyStream } from './lib/dkim.js'
 
-const dkim = require('./lib/dkim')
+/**
+ * @typedef {import('./lib/dkim.js').SignProperties} SignProperties
+ * @typedef {import('./lib/dkim.js').SignatureResult} SignatureResult
+ */
 
-const { DKIMVerifyStream, DKIMSignStream } = dkim
+export function register() {
+  const debug = (/** @type {string} */ str) => this.logdebug(str)
+  DKIMObject.prototype.debug = debug
+  DKIMVerifyStream.prototype.debug = debug
 
-exports.register = function () {
-  const plugin = this
   this.load_dkim_ini()
-
-  dkim.DKIMObject.prototype.debug = (str) => {
-    plugin.logdebug(str)
-  }
-
-  DKIMVerifyStream.prototype.debug = (str) => {
-    plugin.logdebug(str)
-  }
 
   if (this.cfg.verify.enabled) {
     this.register_hook('data_post', 'dkim_verify')
@@ -36,13 +32,17 @@ exports.register = function () {
 }
 
 // outbound runs pre_send_trans_email with a connection that has no relaying
-exports.note_relaying = function (next, connection) {
+/**
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ */
+export function note_relaying(next, connection) {
   const txn = connection?.transaction
   if (txn) txn.notes.dkim_relaying = connection.relaying
   next()
 }
 
-exports.load_dkim_ini = function () {
+export function load_dkim_ini() {
   this.cfg = this.config.get(
     'dkim.ini',
     {
@@ -58,11 +58,46 @@ exports.load_dkim_ini = function () {
     this.cfg.verify.timeout = this.timeout ? this.timeout - 1 : 29
   }
 
+  this.cfg.body_canon = this.get_body_canon()
+  if (this.cfg.verify.sigerror_log_level !== undefined) {
+    this.cfg.verify.sigerror_log_level = this.get_sigerror_log_level()
+  }
+
   this.load_dkim_default_key()
   this.cfg.headers_to_sign = this.get_headers_to_sign()
 }
 
-exports.load_dkim_default_key = function () {
+/** @returns {'simple' | 'relaxed'} */
+export function get_body_canon() {
+  const body = this.cfg.canon?.body?.trim().toLowerCase()
+  if (!body || body === 'simple') return 'simple'
+  if (body === 'relaxed') return 'relaxed'
+  this.logerror(`canon.body=${body} is not simple or relaxed, using simple`)
+  return 'simple'
+}
+
+const LOG_LEVELS = [
+  'data',
+  'protocol',
+  'debug',
+  'info',
+  'notice',
+  'warn',
+  'error',
+  'crit',
+  'alert',
+  'emerg',
+]
+
+/** @returns {string | undefined} */
+export function get_sigerror_log_level() {
+  const level = this.cfg.verify.sigerror_log_level?.trim().toLowerCase()
+  if (!level) return
+  if (LOG_LEVELS.includes(level)) return level
+  this.logerror(`verify.sigerror_log_level=${level} is not a log level`)
+}
+
+export function load_dkim_default_key() {
   this.private_key = this.config
     .get('dkim.private.key', 'data', () => {
       this.load_dkim_default_key()
@@ -70,72 +105,111 @@ exports.load_dkim_default_key = function () {
     .join('\n')
 }
 
-exports.load_key = function (file) {
+/**
+ * @param {string} file path of a config file, relative to config/
+ * @returns {string}
+ */
+export function load_key(file) {
   return this.config.get(file, 'data').join('\n')
 }
 
-exports.hook_pre_send_trans_email = function (next, connection) {
-  if (!this.cfg.sign.enabled) return next()
-  if (!connection?.transaction) return next()
+/**
+ * Signs outbound mail. Signing errors are recorded, and the message goes
+ * out unsigned.
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ * @returns {Promise<void>}
+ */
+export async function hook_pre_send_trans_email(next, connection) {
+  const txn = connection?.transaction
+  if (!this.cfg.sign.enabled || !txn) return next()
 
-  if (connection.transaction.notes?.dkim_signed) {
+  if (txn.notes?.dkim_signed) {
     connection.logdebug(this, 'already signed')
     return next()
   }
 
   // === false: mail a plugin creates has no SMTP session and no note
-  if (connection.transaction.notes?.dkim_relaying === false) {
+  if (txn.notes?.dkim_relaying === false) {
     connection.logdebug(this, 'not relaying, skip signing')
     return next()
   }
 
-  this.sign_message(connection, next).catch((err) => {
-    connection.logerror(this, `${err.message}`)
-    next()
-  })
+  try {
+    await this.sign_message(connection)
+  } catch (err) {
+    // results logs it
+    connection.transaction?.results.add(this, { err: err.message })
+  }
+  next()
 }
 
-exports.sign_message = async function (connection, next) {
+/**
+ * Sign the transaction's message and add its DKIM-Signature header. Skips
+ * (resolves without signing) when no key is configured for the sender.
+ * @param {any} connection
+ * @returns {Promise<void>}
+ */
+export async function sign_message(connection) {
   const props = await this.get_sign_properties(connection)
 
-  if (!connection?.transaction) return next()
-  if (!props || !this.has_key_data(connection, props)) return next()
+  const txn = connection?.transaction
+  if (!txn) return
+  if (!props || !this.has_key_data(connection, props)) return
 
   connection.logdebug(this, `domain: ${props.domain}`)
 
-  const txn = connection.transaction
   props.headers = this.cfg.headers_to_sign
-  props.body_canon = this.cfg.canon?.body || 'simple'
+  props.body_canon = this.cfg.body_canon
 
   try {
     const dkim_header = await this.run_sign_stream(txn, props)
     connection.loginfo(this, `signed for ${props.domain}`)
     txn.results.add(this, { pass: dkim_header })
     txn.add_header('DKIM-Signature', dkim_header)
-    connection.transaction.notes.dkim_signed = true
+    txn.notes.dkim_signed = true
+  } finally {
     // Defensive unpipe — see haraka/message-stream#22.
     txn.message_stream.unpipe()
-    next()
-  } catch (err) {
-    txn.results.add(this, { err: err.message })
-    txn.message_stream.unpipe()
-    next(err)
   }
 }
 
-exports.run_sign_stream = function (txn, props) {
-  return new Promise((resolve, reject) => {
-    txn.message_stream.pipe(
-      new DKIMSignStream(props, txn.header, (err, dkim_header) => {
-        if (err) return reject(err)
-        resolve(dkim_header)
-      }),
-      {}, // options
-    )
-  })
+/**
+ * @param {any} txn
+ * @param {SignProperties} props
+ * @returns {Promise<string>} the DKIM-Signature header value
+ */
+export function run_sign_stream(txn, props) {
+  return pipe_until_done(
+    txn.message_stream,
+    new DKIMSignStream(props, txn.header),
+    {},
+  )
 }
 
-exports.get_sign_properties = async function (connection) {
+/**
+ * message-stream's pipe cleanup never ends a destination after a read
+ * error, so pass the error on, or done never settles.
+ * @template T
+ * @param {any} message_stream
+ * @param {import('node:stream').Writable & { done: Promise<T> }} dest
+ * @param {object} opts
+ * @returns {Promise<T>}
+ */
+function pipe_until_done(message_stream, dest, opts) {
+  const onError = (/** @type {Error} */ err) => dest.destroy(err)
+  message_stream.once('error', onError)
+  message_stream.pipe(dest, opts)
+  return dest.done.finally(() =>
+    message_stream.removeListener('error', onError),
+  )
+}
+
+/**
+ * @param {any} connection
+ * @returns {Promise<Partial<SignProperties> | undefined>}
+ */
+export async function get_sign_properties(connection) {
   if (!connection.transaction) return
 
   const domain = this.get_sender_domain(connection)
@@ -162,7 +236,6 @@ exports.get_sign_properties = async function (connection) {
 
   if (!connection.transaction) return props
 
-  // a directory for ${domain} exists
   if (keydir) {
     props.domain = path.basename(keydir) // keydir might be apex (vs sub)domain
     props.private_key = this.load_key(
@@ -183,7 +256,6 @@ exports.get_sign_properties = async function (connection) {
       })
     }
 
-    // AND has correct files
     if (props.selector && props.private_key) return props
   }
 
@@ -207,13 +279,18 @@ exports.get_sign_properties = async function (connection) {
   return props
 }
 
-// Resolve the most specific config/dkim/<domain> directory that exists,
-// walking from the full host up the label hierarchy (e.g. mail.example.com,
-// then example.com). The walk stops at two labels so we never match a
-// single-label TLD directory like config/dkim/com/. Admins who need
-// public-suffix-aware behavior (e.g. distinguishing example.co.uk from
-// co.uk) should configure explicit per-domain directories.
-exports.get_key_dir = async function (connection, domain) {
+/**
+ * Resolve the most specific config/dkim/<domain> directory that exists,
+ * walking from the full host up the label hierarchy (e.g. mail.example.com,
+ * then example.com). The walk stops at two labels so we never match a
+ * single-label TLD directory like config/dkim/com/. Admins who need
+ * public-suffix-aware behavior (e.g. distinguishing example.co.uk from
+ * co.uk) should configure explicit per-domain directories.
+ * @param {any} connection
+ * @param {string} [domain]
+ * @returns {Promise<string | undefined>}
+ */
+export async function get_key_dir(connection, domain) {
   if (!domain) return
 
   const haraka_dir = process.env.HARAKA || ''
@@ -238,13 +315,16 @@ exports.get_key_dir = async function (connection, domain) {
     }
   }
 
-  connection.logdebug(this, undefined)
+  connection.logdebug(this, `no key dir for ${domain}`)
 }
 
-exports.has_key_data = function (conn, props) {
-  let missing = undefined
-
-  // Make sure we have all the relevant configuration
+/**
+ * @param {any} conn
+ * @param {Partial<SignProperties>} props
+ * @returns {props is SignProperties}
+ */
+export function has_key_data(conn, props) {
+  let missing
   if (!props.private_key) {
     missing = 'private key'
   } else if (!props.selector) {
@@ -269,7 +349,8 @@ exports.has_key_data = function (conn, props) {
   return true
 }
 
-exports.get_headers_to_sign = function () {
+/** @returns {string[]} lower-cased names of the headers to sign, always with from */
+export function get_headers_to_sign() {
   if (!this.cfg?.sign?.headers) return ['from']
 
   const headers = this.cfg.sign.headers
@@ -283,7 +364,11 @@ exports.get_headers_to_sign = function () {
   return headers
 }
 
-exports.get_sender_domain = function (connection) {
+/**
+ * @param {any} connection
+ * @returns {string | undefined} the domain whose key should sign
+ */
+export function get_sender_domain(connection) {
   const txn = connection?.transaction
   if (!txn) return
 
@@ -316,7 +401,12 @@ exports.get_sender_domain = function (connection) {
   return this.sender_header_domain(connection, txn) ?? envelope_domain
 }
 
-exports.envelope_domain = function (connection, txn) {
+/**
+ * @param {any} connection
+ * @param {any} txn
+ * @returns {string | undefined}
+ */
+export function envelope_domain(connection, txn) {
   if (!txn.mail_from?.host) return
   try {
     return txn.mail_from.host.toLowerCase()
@@ -325,7 +415,11 @@ exports.envelope_domain = function (connection, txn) {
   }
 }
 
-exports.parse_address_header = function (connection, hdr) {
+/**
+ * @param {any} connection
+ * @param {string} hdr
+ */
+export function parse_address_header(connection, hdr) {
   try {
     return parseHeader(hdr)
   } catch (ignore) {
@@ -336,7 +430,12 @@ exports.parse_address_header = function (connection, hdr) {
   }
 }
 
-exports.sender_header_domain = function (connection, txn) {
+/**
+ * @param {any} connection
+ * @param {any} txn
+ * @returns {string | undefined}
+ */
+export function sender_header_domain(connection, txn) {
   const sender = txn.header.get('Sender')
   if (!sender) return
   try {
@@ -346,42 +445,49 @@ exports.sender_header_domain = function (connection, txn) {
   }
 }
 
-exports.dkim_verify = function (next, connection) {
+/**
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ * @returns {Promise<void>}
+ */
+export async function dkim_verify(next, connection) {
   if (!this.cfg.verify.enabled) return next()
 
   const txn = connection?.transaction
   if (!txn) return next()
 
-  this.verify_message(connection, txn).then(
-    (args) => {
-      // Defensive unpipe — see haraka/message-stream#22.
-      txn.message_stream.unpipe()
-      next(...args)
-    },
-    (err) => {
-      txn.results.add(this, { err })
-      txn.message_stream.unpipe()
-      next()
-    },
+  /** @type {[] | [number, string]} */
+  let args = []
+  try {
+    args = await this.verify_message(connection, txn)
+  } catch (err) {
+    txn.results.add(this, { err: err.message })
+  }
+  // Defensive unpipe — see haraka/message-stream#22.
+  txn.message_stream.unpipe()
+  next(...args)
+}
+
+/**
+ * @param {any} txn
+ * @returns {Promise<SignatureResult[]>} one entry per DKIM-Signature
+ */
+export async function run_verify_stream(txn) {
+  const { results } = await pipe_until_done(
+    txn.message_stream,
+    new DKIMVerifyStream(this.cfg.verify),
+    { line_endings: '\r\n' },
   )
+  return results
 }
 
-exports.run_verify_stream = function (txn) {
-  return new Promise((resolve, reject) => {
-    const verifier = new DKIMVerifyStream(
-      this.cfg.verify,
-      (err, result, results) => {
-        if (err) return reject(err)
-        resolve(results)
-      },
-    )
-    txn.message_stream.pipe(verifier, { line_endings: '\r\n' })
-  })
-}
-
-// Runs verification and records results. Resolves to the args array to
-// pass to next() (empty, or [CONT, 'no/bad signature']).
-exports.verify_message = async function (connection, txn) {
+/**
+ * Runs verification and records results.
+ * @param {any} connection
+ * @param {any} txn
+ * @returns {Promise<[] | [number, string]>} the arguments for next()
+ */
+export async function verify_message(connection, txn) {
   const results = await this.run_verify_stream(txn)
 
   if (!results || results.length === 0) {
@@ -398,9 +504,11 @@ exports.verify_message = async function (connection, txn) {
     connection.auth_results(
       `dkim=${res.result}${res_err} header.i=${utils.auth_results_value(res.identity)} header.d=${utils.auth_results_value(res.domain)} header.s=${utils.auth_results_value(res.selector)}`,
     )
-    connection.loginfo(
+    const log = connection[`log${res.emit_log_level}`] ?? connection.loginfo
+    log.call(
+      connection,
       this,
-      `identity="${res.identity}" domain="${res.domain}" selector="${res.selector}" result=${res.result} ${res_err}`,
+      `identity="${res.identity}" domain="${res.domain}" selector="${res.selector}" result=${res.result}${res_err}`,
     )
 
     // save to ResultStore

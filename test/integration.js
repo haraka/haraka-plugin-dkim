@@ -1,17 +1,15 @@
-'use strict'
+import assert from 'node:assert/strict'
+import { describe, it, afterEach, mock } from 'node:test'
+import crypto from 'node:crypto'
+import dns from 'node:dns'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 
-const assert = require('node:assert/strict')
-const { describe, it, afterEach, mock } = require('node:test')
-const crypto = require('node:crypto')
-const dns = require('node:dns')
-const fs = require('node:fs')
-const os = require('node:os')
-const path = require('node:path')
-const { spawnSync } = require('node:child_process')
+import { Header } from '@haraka/email-message'
 
-const message = require('haraka-email-message')
-
-const { DKIMSignStream, DKIMVerifyStream } = require('../lib/dkim')
+import { DKIMSignStream, DKIMVerifyStream } from '../lib/dkim.js'
 
 // ─── Binary discovery ────────────────────────────────────────────────────────
 // Searches fixed paths covering MacPorts (/opt/local) and standard system dirs,
@@ -152,49 +150,38 @@ function opendkimVerify(signedMsgPath, pubKeyDerB64) {
 // Sign a CRLF-formatted email with Haraka's DKIMSignStream.
 // Resolves with the DKIM-Signature header value (everything after "DKIM-Signature: ").
 function harakaSign(headerLines, body, privKeyPem) {
-  return new Promise((resolve, reject) => {
-    const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
-    const hdr = new message.Header()
-    hdr.parse(headerLines)
+  const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
+  const hdr = new Header()
+  hdr.parse(headerLines)
 
-    const signer = new DKIMSignStream(
-      {
-        selector: SELECTOR,
-        domain: DOMAIN,
-        private_key: privKeyPem,
-        headers: SIGN_HEADERS,
-      },
-      hdr,
-      (err, value) => {
-        if (err) return reject(err)
-        resolve(value)
-      },
-    )
-    signer.write(Buffer.from(emailStr))
-    signer.end()
-  })
+  const signer = new DKIMSignStream(
+    {
+      selector: SELECTOR,
+      domain: DOMAIN,
+      private_key: privKeyPem,
+      headers: SIGN_HEADERS,
+    },
+    hdr,
+  )
+  signer.end(Buffer.from(emailStr))
+  return signer.done
 }
 
 // Verify a signed email string with Haraka's DKIMVerifyStream.
 // DNS is mocked so all selector queries for DOMAIN return the given public key.
 // Resolves with the overall result string ('pass', 'fail', etc.).
-function harakaVerify(signedEmailStr, pubKeyDerB64) {
-  return new Promise((resolve, reject) => {
-    mock.method(dns.promises, 'resolveTxt', async (name) => {
-      if (name.endsWith(`._domainkey.${DOMAIN}`)) {
-        return [[`v=DKIM1; k=rsa; p=${pubKeyDerB64}`]]
-      } else {
-        throw Object.assign(new Error('NXDOMAIN'), { code: dns.NXDOMAIN })
-      }
-    })
-
-    const verifier = new DKIMVerifyStream({ timeout: 10 }, (err, result) => {
-      if (err) return reject(err)
-      resolve(result)
-    })
-    verifier.write(Buffer.from(signedEmailStr))
-    verifier.end()
+async function harakaVerify(signedEmailStr, pubKeyDerB64) {
+  mock.method(dns.promises, 'resolveTxt', async (name) => {
+    if (name.endsWith(`._domainkey.${DOMAIN}`)) {
+      return [[`v=DKIM1; k=rsa; p=${pubKeyDerB64}`]]
+    }
+    throw Object.assign(new Error('NXDOMAIN'), { code: dns.NXDOMAIN })
   })
+
+  const verifier = new DKIMVerifyStream({ timeout: 10 })
+  verifier.end(Buffer.from(signedEmailStr))
+  const { result } = await verifier.done
+  return result
 }
 
 // Extract a DKIM tag value from a DKIM-Signature header value string.
