@@ -97,7 +97,8 @@ selector = name
 domain = name
 
 [canon]
-body = relaxed  ; allowed: simple, relaxed; default: simple
+; simple (the default) or relaxed
+body = relaxed
 ```
 
 - headers: the list of headers that should be signed, separated by commas, colons or semi-colons. A verifier that accepts the signature can detect modification of any signed header instance present at signing time (RFC 6376 §5.4.2). The signer covers every instance of each named header. 'From' header is required by the RFC and will be added if missing.
@@ -136,8 +137,10 @@ Verify DKIM signatures as defined by RFC 6376 and add an Authentication-Results 
 
 ```ini
 [verify]
-; allowed_time_skew = (How far can we stretch on time matching, in secs. Useful when clock is skewed.)
-; sigerror_log_level =
+; seconds of clock skew tolerated in the signature's t= and x= times
+; allowed_time_skew = 60
+; the log level of signatures with an error (default: info)
+; sigerror_log_level = notice
 ```
 
 ## Testing

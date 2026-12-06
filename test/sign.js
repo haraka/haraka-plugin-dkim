@@ -1,34 +1,32 @@
-'use strict'
+import assert from 'node:assert/strict'
+import { describe, it, mock, afterEach } from 'node:test'
+import crypto from 'node:crypto'
+import dns from 'node:dns'
+import fs from 'node:fs'
+import path from 'node:path'
 
-const assert = require('node:assert/strict')
-const { describe, it, mock, afterEach } = require('node:test')
-const crypto = require('node:crypto')
-const dns = require('node:dns')
-const fs = require('node:fs')
-const path = require('node:path')
+import { Header } from '@haraka/email-message'
 
-const message = require('haraka-email-message')
-
-const { DKIMObject, DKIMSignStream, DKIMVerifyStream } = require('../lib/dkim')
+import { DKIMObject, DKIMSignStream, DKIMVerifyStream } from '../lib/dkim.js'
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
 // 1024-bit RSA key — large enough for RSA-SHA256 signing, used for body hash
 // and signing tests where key padding in DER doesn't matter.
 const rsa1024PrivateKey = fs.readFileSync(
-  path.join(__dirname, 'fixtures', 'rsa1024.private.pem'),
+  path.join(import.meta.dirname, 'fixtures', 'rsa1024.private.pem'),
   'utf8',
 )
 
 // 1280-bit RSA key — always produces DER with base64 '=' padding; used for
 // round-trip sign+verify to exercise the DNS p= truncation fix.
 const rsa1280PrivateKey = fs.readFileSync(
-  path.join(__dirname, 'fixtures', 'rsa1280.private.pem'),
+  path.join(import.meta.dirname, 'fixtures', 'rsa1280.private.pem'),
   'utf8',
 )
 const rsa1280PublicKeyDer = fs
   .readFileSync(
-    path.join(__dirname, 'fixtures', 'rsa1280.public.der.b64'),
+    path.join(import.meta.dirname, 'fixtures', 'rsa1280.public.der.b64'),
     'utf8',
   )
   .trim()
@@ -50,35 +48,34 @@ function getValueFromDKIMHeader(dkimHeader, key) {
 
 // Sign an email and resolve with the DKIM-Signature header value (after 'v=1; ...')
 function signEmail(headerLines, body, headersList, privateKey) {
-  return new Promise((resolve, reject) => {
-    const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
-    const header = new message.Header()
-    header.parse(headerLines)
+  const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
+  const header = new Header()
+  header.parse(headerLines)
 
-    const props = {
-      selector: 'testkey',
-      domain: 'example.com',
-      private_key: privateKey,
-      headers: headersList,
-    }
+  const props = {
+    selector: 'testkey',
+    domain: 'example.com',
+    private_key: privateKey,
+    headers: headersList,
+  }
 
-    const signer = new DKIMSignStream(props, header, (err, dkimValue) => {
-      if (err) return reject(err)
-      resolve(dkimValue)
-    })
-    signer.write(Buffer.from(emailStr))
-    signer.end()
-  })
+  const signer = new DKIMSignStream(props, header)
+  signer.end(Buffer.from(emailStr))
+  return signer.done
 }
 
 // Build a full signed email string (DKIM-Signature header prepended)
-function buildSignedEmail(headerLines, body, headersList, privateKey) {
-  return signEmail(headerLines, body, headersList, privateKey).then(
-    (dkimValue) => {
-      const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
-      return `DKIM-Signature: ${dkimValue}\r\n${emailStr}`
-    },
-  )
+async function buildSignedEmail(headerLines, body, headersList, privateKey) {
+  const dkimValue = await signEmail(headerLines, body, headersList, privateKey)
+  const emailStr = `${headerLines.join('\r\n')}\r\n\r\n${body}`
+  return `DKIM-Signature: ${dkimValue}\r\n${emailStr}`
+}
+
+async function verify(email) {
+  const verifier = new DKIMVerifyStream({ timeout: 5 })
+  verifier.end(Buffer.from(email))
+  const { result } = await verifier.done
+  return result
 }
 
 afterEach(() => {
@@ -125,12 +122,12 @@ describe('DKIMObject.canonicalize (relaxed body)', () => {
     assert.equal(canon('Hello\n'), 'Hello\r\n')
   })
 
-  it('signs with relaxed body canonicalization', (t, done) => {
+  it('signs with relaxed body canonicalization', async () => {
     const { privateKey } = crypto.generateKeyPairSync('rsa', {
       modulusLength: 1024,
     })
     const headerLines = ['From: <user@example.com>', 'Subject: Test']
-    const hdr = new message.Header()
+    const hdr = new Header()
     hdr.parse(headerLines)
 
     const props = {
@@ -141,16 +138,13 @@ describe('DKIMObject.canonicalize (relaxed body)', () => {
       body_canon: 'relaxed',
     }
 
-    const signer = new DKIMSignStream(props, hdr, (err, dkimValue) => {
-      assert.ifError(err)
-      assert.ok(dkimValue.includes('c=relaxed/relaxed'))
-      done()
-    })
+    const signer = new DKIMSignStream(props, hdr)
 
     // Relaxed body: ignore trailing spaces, collapse multiple spaces
     signer.write(Buffer.from('Line 1  \r\n'))
     signer.write(Buffer.from('Line    2\r\n'))
     signer.end()
+    assert.ok((await signer.done).includes('c=relaxed/relaxed'))
   })
 })
 
@@ -202,68 +196,104 @@ describe('DKIMSignStream body hashing (simple canonicalization)', () => {
     private_key: rsa1024PrivateKey,
   }
 
-  function makeSignStream(headers, callback) {
-    const header = new message.Header()
+  function makeSignStream(headers) {
+    const header = new Header()
     header.parse(headers)
     props.headers = ['from']
-    return new DKIMSignStream(props, header, callback)
+    return new DKIMSignStream(props, header)
   }
+
+  const APPENDIX_A_BH = '2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8='
 
   // RFC 6376 Appendix A known body hash for the example in that appendix.
   // Verified independently: echo -e -n 'Hi.\r\n\r\nWe lost the game. Are you hungry yet?\r\n\r\nJoe.\r\n' | openssl dgst -binary -sha256 | openssl base64
-  it('produces correct body hash for RFC 6376 Appendix A message', () => {
+  it('produces correct body hash for RFC 6376 Appendix A message', async () => {
     const email =
       'Ignored: header\r\n\r\nHi.\r\n\r\nWe lost the game. Are you hungry yet?\r\n\r\nJoe.\r\n'
-    const signer = makeSignStream(['Ignored: header'], (_n, dkim) => {
-      assert.equal(
-        getValueFromDKIMHeader(dkim, 'bh'),
-        '2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=',
-      )
-    })
-    signer.write(Buffer.from(email))
-    signer.end()
+    const signer = makeSignStream(['Ignored: header'])
+    signer.end(Buffer.from(email))
+    assert.equal(getValueFromDKIMHeader(await signer.done, 'bh'), APPENDIX_A_BH)
   })
 
   // SHA-256 of '\r\n' (empty body canonicalized) = frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=
-  it('produces correct hash for empty body', () => {
-    const email = 'Ignored: header\r\n\r\n'
-    const signer = makeSignStream(['Ignored: header'], (_n, dkim) => {
-      assert.equal(
-        getValueFromDKIMHeader(dkim, 'bh'),
-        'frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=',
-      )
-    })
-    signer.write(Buffer.from(email))
-    signer.end()
+  it('produces correct hash for empty body', async () => {
+    const signer = makeSignStream(['Ignored: header'])
+    signer.end(Buffer.from('Ignored: header\r\n\r\n'))
+    assert.equal(
+      getValueFromDKIMHeader(await signer.done, 'bh'),
+      'frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=',
+    )
   })
 
-  it('produces same hash when message is written in two chunks', () => {
-    const signer = makeSignStream(['Ignored: header'], (_n, dkim) => {
-      assert.equal(
-        getValueFromDKIMHeader(dkim, 'bh'),
-        '2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=',
-      )
-    })
+  it('produces same hash when message is written in two chunks', async () => {
+    const signer = makeSignStream(['Ignored: header'])
     signer.write(
       Buffer.from('Ignored: header\r\n\r\nHi.\r\n\r\nWe lost the game. '),
     )
     signer.write(Buffer.from('Are you hungry yet?\r\n\r\nJoe.\r\n'))
     signer.end()
+    assert.equal(getValueFromDKIMHeader(await signer.done, 'bh'), APPENDIX_A_BH)
   })
 
-  it('strips trailing CRLF lines per simple body canonicalization', () => {
+  it('hashes a final line that lacks a line ending', async () => {
+    const signer = makeSignStream(['Ignored: header'])
+    signer.end(
+      Buffer.from(
+        'Ignored: header\r\n\r\nHi.\r\n\r\nWe lost the game. Are you hungry yet?\r\n\r\nJoe.',
+      ),
+    )
+    assert.equal(getValueFromDKIMHeader(await signer.done, 'bh'), APPENDIX_A_BH)
+  })
+
+  it('does not hash an unterminated header as body', async () => {
+    const signer = makeSignStream(['Ignored: header'])
+    signer.end(Buffer.from('Ignored: header'))
+    assert.equal(
+      getValueFromDKIMHeader(await signer.done, 'bh'),
+      'frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=',
+    )
+  })
+
+  it('strips trailing CRLF lines per simple body canonicalization', async () => {
     // Trailing empty lines must be removed; body hash must equal the one for
     // the same message without trailing CRLFs.
     const email =
       'Ignored: header\r\n\r\nHi.\r\n\r\nWe lost the game. Are you hungry yet?\r\n\r\nJoe.\r\n\r\n\r\n'
-    const signer = makeSignStream(['Ignored: header'], (_n, dkim) => {
-      assert.equal(
-        getValueFromDKIMHeader(dkim, 'bh'),
-        '2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=',
-      )
-    })
-    signer.write(Buffer.from(email))
-    signer.end()
+    const signer = makeSignStream(['Ignored: header'])
+    signer.end(Buffer.from(email))
+    assert.equal(getValueFromDKIMHeader(await signer.done, 'bh'), APPENDIX_A_BH)
+  })
+
+  it('hashes an empty relaxed body as the empty string (RFC 6376 §3.4.4)', async () => {
+    const header = new Header()
+    header.parse(['From: test@example.com'])
+    const signer = new DKIMSignStream(
+      { ...props, headers: ['from'], body_canon: 'relaxed' },
+      header,
+    )
+    signer.end(Buffer.from('From: test@example.com\r\n\r\n \r\n\r\n'))
+    assert.equal(
+      getValueFromDKIMHeader(await signer.done, 'bh'),
+      '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=',
+    )
+  })
+
+  it('rejects when the private key is unusable', async () => {
+    const header = new Header()
+    header.parse(['From: test@example.com'])
+    const signer = new DKIMSignStream(
+      { ...props, private_key: 'not a key', headers: ['from'] },
+      header,
+    )
+    signer.end(Buffer.from('From: test@example.com\r\n\r\nHi\r\n'))
+    await assert.rejects(signer.done)
+  })
+
+  it('rejects when destroyed before the end', async () => {
+    const signer = makeSignStream(['Ignored: header'])
+    signer.write(Buffer.from('Ignored: header\r\n\r\nHi.\r\n'))
+    signer.destroy()
+    await assert.rejects(signer.done, { message: 'Stream destroyed' })
   })
 })
 
@@ -330,91 +360,84 @@ describe('DKIMSignStream header format', () => {
 // ─── Round-trip sign + verify ─────────────────────────────────────────────────
 
 describe('sign + verify round-trip', () => {
-  it('a signed message verifies as pass (1024-bit key)', (t, done) => {
-    const crypto = require('node:crypto')
+  it('a signed message verifies as pass (1024-bit key)', async () => {
     const pubDer = crypto
       .createPublicKey(rsa1024PrivateKey)
       .export({ type: 'spki', format: 'der' })
       .toString('base64')
 
-    buildSignedEmail(
+    const signedEmail = await buildSignedEmail(
       ['From: test@example.com'],
       'Hello world\r\n',
       ['from'],
       rsa1024PrivateKey,
     )
-      .then((signedEmail) => {
-        mock.method(dns.promises, 'resolveTxt', async () => {
-          return [[`v=DKIM1; k=rsa; p=${pubDer}`]]
-        })
+    mock.method(dns.promises, 'resolveTxt', async () => [
+      [`v=DKIM1; k=rsa; p=${pubDer}`],
+    ])
 
-        const verifier = new DKIMVerifyStream({ timeout: 5 }, (err, result) => {
-          assert.ifError(err)
-          assert.equal(result, 'pass', `expected pass, got ${result}`)
-          done()
-        })
-        verifier.write(Buffer.from(signedEmail))
-        verifier.end()
-      })
-      .catch(done)
+    const result = await verify(signedEmail)
+    assert.equal(result, 'pass', `expected pass, got ${result}`)
   })
 
-  it('a signed message verifies as pass (1280-bit key, DER with = padding)', (t, done) => {
-    buildSignedEmail(
+  it('a signed message verifies as pass (1280-bit key, DER with = padding)', async () => {
+    const signedEmail = await buildSignedEmail(
       ['From: test@example.com'],
       'Hello world\r\n',
       ['from'],
       rsa1280PrivateKey,
     )
-      .then((signedEmail) => {
-        mock.method(dns.promises, 'resolveTxt', async () => {
-          return [[`v=DKIM1; k=rsa; p=${rsa1280PublicKeyDer}`]]
-        })
+    mock.method(dns.promises, 'resolveTxt', async () => [
+      [`v=DKIM1; k=rsa; p=${rsa1280PublicKeyDer}`],
+    ])
 
-        const verifier = new DKIMVerifyStream({ timeout: 5 }, (err, result) => {
-          assert.ifError(err)
-          assert.equal(
-            result,
-            'pass',
-            `1280-bit key DER (ends with '=') must verify as pass; got ${result}`,
-          )
-          done()
-        })
-        verifier.write(Buffer.from(signedEmail))
-        verifier.end()
-      })
-      .catch(done)
+    const result = await verify(signedEmail)
+    assert.equal(
+      result,
+      'pass',
+      `1280-bit key DER (ends with '=') must verify as pass; got ${result}`,
+    )
   })
 
-  it('tampered body produces fail', (t, done) => {
-    buildSignedEmail(
+  it('an empty body signed with relaxed canonicalization verifies', async () => {
+    const header = new Header()
+    header.parse(['From: test@example.com'])
+    const signer = new DKIMSignStream(
+      {
+        selector: 'testkey',
+        domain: 'example.com',
+        private_key: rsa1280PrivateKey,
+        headers: ['from'],
+        body_canon: 'relaxed',
+      },
+      header,
+    )
+    const email = 'From: test@example.com\r\n\r\n'
+    signer.end(Buffer.from(email))
+    const signed = `DKIM-Signature: ${await signer.done}\r\n${email}`
+    mock.method(dns.promises, 'resolveTxt', async () => [
+      [`v=DKIM1; k=rsa; p=${rsa1280PublicKeyDer}`],
+    ])
+    assert.equal(await verify(signed), 'pass')
+  })
+
+  it('tampered body produces fail', async () => {
+    const signedEmail = await buildSignedEmail(
       ['From: test@example.com'],
       'Hello world\r\n',
       ['from'],
       rsa1280PrivateKey,
     )
-      .then((signedEmail) => {
-        const tamperedEmail = signedEmail.replace(
-          'Hello world',
-          'Tampered body',
-        )
+    const tamperedEmail = signedEmail.replace('Hello world', 'Tampered body')
+    mock.method(dns.promises, 'resolveTxt', async () => [
+      [`v=DKIM1; k=rsa; p=${rsa1280PublicKeyDer}`],
+    ])
 
-        mock.method(dns.promises, 'resolveTxt', async () => {
-          return [[`v=DKIM1; k=rsa; p=${rsa1280PublicKeyDer}`]]
-        })
-
-        const verifier = new DKIMVerifyStream({ timeout: 5 }, (err, result) => {
-          assert.ifError(err)
-          assert.equal(
-            result,
-            'fail',
-            `tampered body must produce fail; got ${result}`,
-          )
-          done()
-        })
-        verifier.write(Buffer.from(tamperedEmail))
-        verifier.end()
-      })
-      .catch(done)
+    const result = await verify(tamperedEmail)
+    assert.equal(
+      result,
+      'fail',
+      `tampered body must produce fail; got ${result}`,
+    )
   })
 })

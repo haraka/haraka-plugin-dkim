@@ -4,6 +4,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.0] - 2026-12-06
+
+- change: ESM, requires Node 24; .d.ts from JSDoc
+- change(lib): DKIMSignStream and DKIMVerifyStream are Writable streams that settle a `done` promise, and DKIMObject settles one per signature; no callbacks
+- change(lib): import the library from `haraka-plugin-dkim/lib/dkim`
+- fix: an empty body under relaxed canonicalization hashes the empty string (RFC 6376 §3.4.4)
+- fix(sign): a message not ending in CRLF lost the blank lines before its last line from the body hash
+- fix(sign): an unterminated header was hashed as body
+- fix(sign): an unusable private key crashed Haraka; signing errors now go to results and the message goes out unsigned
+- fix(sign): a signing error skipped the remaining queue_outbound plugins
+- fix(sign): an invalid canon.body logs an error and uses simple
+- fix(verify): a duplicate tag or unknown c= makes a signature invalid
+- fix(verify): a DKIM-Signature with a U+2028 threw, losing every signature's result
+- fix(verify): signatures in headers that end without a line ending are evaluated
+- fix: a message_stream error no longer stalls the hook until the plugin timeout
+- fix: sigerror_log_level sets the log level of signature errors
+- fix(config): the canon example works when uncommented
+- dep: @haraka/utils 3; dkimverify parses options with node:util, nopt removed
+
 ### [1.3.3] - 2026-11-25
 
 - fix: skip signing mail received from a non-relaying client
@@ -128,3 +147,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [1.3.1]: https://github.com/haraka/haraka-plugin-dkim/releases/tag/v1.3.1
 [1.3.2]: https://github.com/haraka/haraka-plugin-dkim/releases/tag/v1.3.2
 [1.3.3]: https://github.com/haraka/haraka-plugin-dkim/releases/tag/v1.3.3
+[2.0.0]: https://github.com/haraka/haraka-plugin-dkim/releases/tag/v2.0.0
