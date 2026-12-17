@@ -23,12 +23,6 @@ openssl genrsa -out private 2048
 chmod 0400 private
 openssl rsa -in private -out public -pubout
 
-# Haraka reads the key after it drops privileges to smtp.ini's user
-if [ -n "$2" ]; then
-    chown -R "$2" . || exit 1
-elif [ "$(id -u)" = 0 ]; then
-    echo "warning: ${DOMAIN}/private is readable only by root; run: chown -R <haraka user> ${DOMAIN}" >&2
-fi
 
 DNS_NAME="$(tr -d '\n' < selector)._domainkey"
 DNS_ADDRESS="v=DKIM1;p=$(grep -v '^-' public | tr -d '\n')"
@@ -71,3 +65,11 @@ the documentation within each plugin contains a longer discussion and links to m
 EO_DKIM_DNS
 
 cd ..
+
+# Haraka reads the key after it drops privileges to smtp.ini's user. Last, so root never writes into a
+# directory the user already owns (a planted symlink would redirect the write).
+if [ -n "$2" ]; then
+    chown -R "$2" "$DOMAIN" || exit 1
+elif [ "$(id -u)" = 0 ]; then
+    echo "warning: ${DOMAIN}/private is readable only by root; run: chown -R <haraka user> ${DOMAIN}" >&2
+fi
