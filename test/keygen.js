@@ -9,7 +9,18 @@ import { promisify } from 'node:util'
 const run = promisify(execFile)
 const script = path.resolve('config/dkim_key_gen.sh')
 
-describe('dkim_key_gen.sh', () => {
+const posix = process.platform !== 'win32'
+
+async function hasSudo() {
+  try {
+    await run('sudo', ['-n', 'true'])
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe('dkim_key_gen.sh', { skip: !posix && 'a POSIX shell script' }, () => {
   it('gives the keys to the user named last', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dkim-keygen-'))
     try {
@@ -36,6 +47,23 @@ describe('dkim_key_gen.sh', () => {
       )
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('as root, gives the keys to another user', async (t) => {
+    if (!(await hasSudo())) return t.skip('needs passwordless sudo')
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dkim-keygen-'))
+    try {
+      await run('sudo', ['-n', 'sh', script, 'example.org', 'nobody'], {
+        cwd: dir,
+      })
+      const { stdout } = await run('id', ['-u', 'nobody'])
+      const key = await fs.stat(path.join(dir, 'example.org', 'private'))
+      // macOS prints nobody's uid as -2; stat reports it unsigned
+      assert.equal(key.uid >>> 0, Number(stdout.trim()) >>> 0)
+      assert.equal(key.mode & 0o777, 0o400)
+    } finally {
+      await run('sudo', ['-n', 'rm', '-rf', dir])
     }
   })
 })
