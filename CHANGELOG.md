@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+- fix(dkim_key_gen.sh): chown the keys to the given user
+- doc: run dkim_key_gen.sh with npx
+
 ### [2.0.0] - 2026-12-06
 
 - change: ESM, requires Node 24; .d.ts from JSDoc
