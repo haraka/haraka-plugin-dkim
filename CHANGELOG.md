@@ -2,7 +2,7 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-### Unreleased
+### [2.0.1] - 2026-12-18
 
 - fix(dkim_key_gen.sh): chown the keys to the given user
 - doc: run dkim_key_gen.sh with npx
