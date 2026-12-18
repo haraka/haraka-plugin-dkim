@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - fix(dkim_key_gen.sh): chown the keys to the given user
 - doc: run dkim_key_gen.sh with npx
+- fix(dkim_key_gen.sh): refuse an existing domain directory
 
 ### [2.0.0] - 2026-12-06
 

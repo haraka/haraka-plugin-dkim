@@ -50,6 +50,25 @@ describe('dkim_key_gen.sh', { skip: !posix && 'a POSIX shell script' }, () => {
     }
   })
 
+  it('refuses a domain directory that already exists, and writes nothing into it', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dkim-keygen-'))
+    try {
+      const domain = path.join(dir, 'example.org')
+      await fs.mkdir(domain)
+      const target = path.join(dir, 'target')
+      await fs.writeFile(target, 'keep')
+      await fs.symlink(target, path.join(domain, 'dns'))
+      await assert.rejects(
+        run('sh', [script, 'example.org'], { cwd: dir }),
+        /exists/,
+      )
+      assert.equal(await fs.readFile(target, 'utf8'), 'keep')
+      assert.deepEqual(await fs.readdir(domain), ['dns'])
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('as root, gives the keys to another user', async (t) => {
     if (!(await hasSudo())) return t.skip('needs passwordless sudo')
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dkim-keygen-'))

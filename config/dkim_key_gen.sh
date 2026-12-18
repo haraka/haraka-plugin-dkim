@@ -10,9 +10,13 @@ usage()
 DOMAIN="$1"
 if [ -z "$DOMAIN" ]; then usage; fi
 
-# Create a directory for each DKIM signing domain
-mkdir -p "$DOMAIN"
-cd "$DOMAIN" || exit
+# A new directory each time: root must not write through files (or symlinks) in a directory the Haraka user owns
+if [ -e "$DOMAIN" ] || [ -L "$DOMAIN" ]; then
+    echo "error: ${DOMAIN} exists; move it away to make a new key" >&2
+    exit 1
+fi
+mkdir "$DOMAIN" || exit 1
+cd "$DOMAIN" || exit 1
 
 # The selector can be any value that is a valid DNS label
 # Create in the common format: mmmYYYY (apr2014)
