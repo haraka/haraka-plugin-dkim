@@ -29,9 +29,14 @@ This plugin implements the [DKIM Core specification](dkimcore.org).
 Generate a DKIM selector and keys for your domain:
 
 ```sh
+mkdir -p /path/to/haraka/config/dkim
 cd /path/to/haraka/config/dkim
-./dkim_key_gen.sh example.org
+npx dkim_key_gen.sh example.org haraka
 ```
+
+The last argument is the user Haraka runs as (`smtp.ini` `user`). The script makes that user the owner of the keys: the private key is readable only by its owner, and Haraka reads it after dropping privileges.
+
+The script refuses a domain directory that already exists: move the old one away to make a new key.
 
 Within the config/dkim/${domain} directory will be 4 files:
 
